@@ -40,10 +40,12 @@ import org.apache.spark.util.{RpcUtils, ThreadUtils}
  * Interface allowing applications to speak with a Spark standalone cluster manager.
  *
  * Takes a master URL, an app description, and a listener for cluster events, and calls
- * back the listener when various events occur.
+ * back the listener when various events occur. When registering with multiple masters,
+ * the client sticks with the first response it receives and ignores subsequent duplicate
+ * registration confirmations from the same or different masters.
  *
  * @param masterUrls Each url should look like spark://host:port.
- */
+*/
 private[spark] class StandaloneAppClient(
     rpcEnv: RpcEnv,
     masterUrls: Array[String],
@@ -160,15 +162,28 @@ private[spark] class StandaloneAppClient(
 
     override def receive: PartialFunction[Any, Unit] = {
       case RegisteredApplication(appId_, masterRef) =>
-        // FIXME How to handle the following cases?
-        // 1. A master receives multiple registrations and sends back multiple
-        // RegisteredApplications due to an unstable network.
-        // 2. Receive multiple RegisteredApplication from different masters because the master is
-        // changing.
-        appId.set(appId_)
-        registered.set(true)
-        master = Some(masterRef)
-        listener.connected(appId.get)
+        // A driver may receive multiple registration responses if there are retries or
+        // multiple masters are contacted.  The first successful registration wins and any
+        // subsequent `RegisteredApplication` messages are ignored.
+        if (!registered.get) {
+          appId.set(appId_)
+          registered.set(true)
+          master = Some(masterRef)
+          listener.connected(appId.get)
+        } else {
+          master match {
+            case Some(currentMaster) if currentMaster.address == masterRef.address =>
+              logInfo(log"Ignore duplicate RegisteredApplication from " +
+                log"${MDC(MASTER_URL, masterRef.address.toSparkURL)}")
+            case Some(currentMaster) =>
+              logWarning(log"Ignore RegisteredApplication from " +
+                log"${MDC(MASTER_URL, masterRef.address.toSparkURL)} because already " +
+                log"connected to ${MDC(MASTER_URL, currentMaster.address.toSparkURL)}")
+            case None =>
+              logWarning(log"Ignore RegisteredApplication from ${MDC(MASTER_URL, masterRef.address.toSparkURL)}" +
+                log" because already registered")
+          }
+        }
 
       case ApplicationRemoved(message) =>
         markDead("Master removed our application: %s".format(message))
