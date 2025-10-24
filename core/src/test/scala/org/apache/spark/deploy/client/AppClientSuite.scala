@@ -27,13 +27,14 @@ import org.scalatest.concurrent.{Eventually, ScalaFutures}
 
 import org.apache.spark._
 import org.apache.spark.deploy.{ApplicationDescription, Command, DeployTestUtils}
-import org.apache.spark.deploy.DeployMessages.{MasterStateResponse, RequestMasterState, WorkerDecommissioning}
+import org.apache.spark.deploy.DeployMessages.{MasterStateResponse, RequestMasterState,
+  WorkerDecommissioning, RegisteredApplication}
 import org.apache.spark.deploy.master.{ApplicationInfo, Master}
 import org.apache.spark.deploy.worker.Worker
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.resource.{ExecutorResourceRequests, ResourceProfileBuilder}
 import org.apache.spark.resource.ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
-import org.apache.spark.rpc.RpcEnv
+import org.apache.spark.rpc.{RpcEndpoint, RpcEnv}
 import org.apache.spark.scheduler.ExecutorDecommissionInfo
 import org.apache.spark.util.Utils
 
@@ -226,6 +227,44 @@ class AppClientSuite
       whenReady(ci.client.requestTotalExecutors(3), timeout(1.seconds)) { success =>
         assert(success === false)
       }
+    }
+  }
+
+  test("ignore duplicate RegisteredApplication messages from same master") {
+    Utils.tryWithResource(new AppClientInst(masterRpcEnv.address.toSparkURL)) { ci =>
+      ci.client.start()
+      eventually(timeout(10.seconds), interval(10.millis)) {
+        val apps = getApplications()
+        assert(ci.listener.connectedIdList.size === 1)
+        assert(apps.length === 1)
+      }
+      val appId = ci.listener.connectedIdList.peek()
+      val clientRef = ci.rpcEnv.setupEndpointRef(ci.rpcEnv.address, "AppClient")
+      clientRef.send(RegisteredApplication(appId, master.self))
+      eventually(timeout(1.seconds), interval(10.millis)) {
+        assert(ci.listener.connectedIdList.size === 1)
+      }
+    }
+  }
+
+  test("ignore conflicting RegisteredApplication messages from different masters") {
+    Utils.tryWithResource(new AppClientInst(masterRpcEnv.address.toSparkURL)) { ci =>
+      ci.client.start()
+      eventually(timeout(10.seconds), interval(10.millis)) {
+        val apps = getApplications()
+        assert(ci.listener.connectedIdList.size === 1)
+        assert(apps.length === 1)
+      }
+      val clientRef = ci.rpcEnv.setupEndpointRef(ci.rpcEnv.address, "AppClient")
+      val otherEnv = RpcEnv.create("otherMaster", "localhost", 0, conf, securityManager)
+      val dummyMasterRef = otherEnv.setupEndpoint("dummy", new RpcEndpoint {
+        override def receive: PartialFunction[Any, Unit] = Map.empty
+      })
+      clientRef.send(RegisteredApplication("dummy", dummyMasterRef))
+      eventually(timeout(1.seconds), interval(10.millis)) {
+        assert(ci.listener.connectedIdList.size === 1)
+      }
+      otherEnv.shutdown()
     }
   }
 
